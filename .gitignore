@@ -1,0 +1,18 @@
+# Build artifacts
+dist/
+
+# Runtime log directories & log files
+USB_Shortcut_Fix_Logs/
+USB_Rescue_Logs/
+logs/
+*.log
+*.tmp
+
+# Executables, shortcuts, and quarantine/sample folders
+*.exe
+*.lnk
+*.scr
+*.vbs
+*.pif
+*[Qq]uarantine*/
+analysis_output/

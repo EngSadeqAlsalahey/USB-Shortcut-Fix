@@ -1,7 +1,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$script:ToolVersion = '1.0'
+$script:ToolVersion = '1.1'
 $script:SystemProtectedDirs = @(
     'System Volume Information',
     '$RECYCLE.BIN',
@@ -76,7 +76,7 @@ function Show-Banner {
     param([PSCustomObject]$LogInfo)
     Clear-Host
     Write-Host '========================================================================' -ForegroundColor Cyan
-    Write-Host '                 USB Shortcut Fix (Portable CLI v1.0)                   ' -ForegroundColor Cyan
+    Write-Host '                 USB Shortcut Fix (Portable CLI v1.1)                   ' -ForegroundColor Cyan
     Write-Host '               Offline Forensic Shortcut & Vault Recovery               ' -ForegroundColor Gray
     Write-Host '                       Dev by: Sadeq AL-Salahey                         ' -ForegroundColor Yellow
     Write-Host '========================================================================' -ForegroundColor Cyan
@@ -544,6 +544,173 @@ function Test-MaliciousRootShortcut {
     }
 
     return [PSCustomObject]@{ IsMalicious = $false; Reason = 'Benign shortcut' }
+}
+
+function Get-ConfirmedWormDirectories {
+    return @(
+        (Join-Path $env:APPDATA 'Kaspersky PURE v3.0'),
+        (Join-Path $env:LOCALAPPDATA 'Kaspersky PURE v3.0'),
+        (Join-Path $env:ProgramData 'Kaspersky PURE v3.0'),
+        'C:\Kaspersky PURE v3.0'
+    )
+}
+
+function Test-PathInConfirmedWormDirectory {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Path).Trim(' ', '"')
+    return ($expanded -match '(?i)(^|[\\/])Kaspersky PURE v3\.0([\\/]|$)')
+}
+
+function Test-ProtectedExecutablePath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    return ($Path -match '(?i)^C:\\Windows\\(System32|SysWOW64)(\\|$)' -or
+            $Path -match '(?i)^C:\\Program Files( \(x86\))?(\\|$)')
+}
+
+function Test-ConfirmedStartupShortcut {
+    param([IO.FileInfo]$Shortcut)
+    $parsed = Parse-LnkStatic -LnkPath $Shortcut.FullName
+    if (-not $parsed.IsValid) { return $null }
+    $references = @($parsed.LocalBasePath, $parsed.RelativePath, $parsed.Arguments)
+    foreach ($reference in $references) {
+        if (Test-PathInConfirmedWormDirectory -Path $reference) { return $parsed }
+        if (-not [string]::IsNullOrWhiteSpace($reference) -and $reference -match '^\.\.[\\/]') {
+            try {
+                $resolved = [IO.Path]::GetFullPath((Join-Path $Shortcut.DirectoryName $reference))
+                if (Test-PathInConfirmedWormDirectory -Path $resolved) { return $parsed }
+            } catch {}
+        }
+    }
+    return $null
+}
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        return (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+function Get-HostConfirmedWormArtifacts {
+    $artifacts = New-Object System.Collections.Generic.List[object]
+    foreach ($path in Get-ConfirmedWormDirectories) {
+        if (Test-Path -LiteralPath $path) {
+            $artifacts.Add([PSCustomObject]@{ Type = 'Folder'; Path = $path; Name = ''; Value = ''; PID = 0 })
+        }
+    }
+
+    foreach ($proc in @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)) {
+        $path = [string]$proc.ExecutablePath
+        if ((Test-PathInConfirmedWormDirectory -Path $path) -and -not (Test-ProtectedExecutablePath -Path $path)) {
+            $artifacts.Add([PSCustomObject]@{ Type = 'Process'; Path = $path; Name = [string]$proc.Name; Value = ''; PID = [int]$proc.ProcessId })
+        }
+    }
+
+    $startupDirs = @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup')) | Select-Object -Unique
+    foreach ($dir in $startupDirs) {
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path -LiteralPath $dir)) {
+            foreach ($lnk in @(Get-ChildItem -LiteralPath $dir -Force -File -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+                $parsed = Test-ConfirmedStartupShortcut -Shortcut $lnk
+                if ($null -ne $parsed) {
+                    $details = 'LocalBasePath={0}; RelativePath={1}; Arguments={2}' -f $parsed.LocalBasePath, $parsed.RelativePath, $parsed.Arguments
+                    $artifacts.Add([PSCustomObject]@{ Type = 'StartupShortcut'; Path = $lnk.FullName; Name = $lnk.Name; Value = $details; PID = 0 })
+                }
+            }
+        }
+    }
+
+    $regPaths = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    )
+    foreach ($key in $regPaths) {
+        if (Test-Path -LiteralPath $key) {
+            $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+            foreach ($property in @($item.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
+                $value = [string]$property.Value
+                if (Test-PathInConfirmedWormDirectory -Path $value) {
+                    $artifacts.Add([PSCustomObject]@{ Type = 'Registry'; Path = $key; Name = $property.Name; Value = $value; PID = 0 })
+                }
+            }
+        }
+    }
+    return @($artifacts)
+}
+
+function Show-ConfirmedHostArtifacts {
+    param([object[]]$Artifacts)
+    foreach ($artifact in $Artifacts) {
+        $detail = switch ($artifact.Type) {
+            'Process' { "PID $($artifact.PID) | $($artifact.Name) | $($artifact.Path)" }
+            'Registry' { "$($artifact.Path) | $($artifact.Name) = $($artifact.Value)" }
+            'StartupShortcut' { "$($artifact.Path) | $($artifact.Value)" }
+            default { $artifact.Path }
+        }
+        Write-Host "  [CONFIRMED] $($artifact.Type): $(ConvertTo-SafeAsciiText $detail)" -ForegroundColor Red
+    }
+}
+
+function Invoke-HostPreFlightCheck {
+    $artifacts = @(Get-HostConfirmedWormArtifacts)
+    return [PSCustomObject]@{ Artifacts = $artifacts; IsInfected = ($artifacts.Count -gt 0) }
+}
+
+function Save-HostCleanupReport {
+    param([string]$LogDir, [string[]]$Lines)
+    $file = Join-Path $LogDir ('Host_Cleanup_{0}.txt' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    [IO.File]::WriteAllLines($file, @('HOST SURGICAL CLEANUP REPORT', ('Generated: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), '') + $Lines, [Text.Encoding]::ASCII)
+    return $file
+}
+
+function Invoke-HostSurgicalCleanup {
+    param([PSCustomObject]$PreFlight, [string]$LogDir)
+    $log = New-Object System.Collections.Generic.List[string]
+    $artifacts = @($PreFlight.Artifacts)
+    $needsAdmin = @($artifacts | Where-Object { $_.Path -match '^(?i)(C:\\ProgramData\\|C:\\|HKLM:)' }).Count -gt 0
+    $isAdmin = Test-IsAdministrator
+    if ($needsAdmin -and -not $isAdmin) {
+        Write-Host '[WARN] Run as Administrator for full host cleanup' -ForegroundColor Yellow
+        $log.Add('[WARN] Run as Administrator for full host cleanup')
+    }
+    foreach ($artifact in @($artifacts | Where-Object Type -eq 'Process')) {
+        try { Stop-Process -Id $artifact.PID -Force -ErrorAction Stop; $log.Add("[OK] Stopped confirmed process: $($artifact.Path)") }
+        catch { $log.Add("[WARN] Could not stop confirmed process: $($artifact.Path) :: $($_.Exception.Message)") }
+    }
+    Start-Sleep -Seconds 1
+    foreach ($artifact in @($artifacts | Where-Object Type -eq 'Process')) {
+        if (Get-Process -Id $artifact.PID -ErrorAction SilentlyContinue) { $log.Add("[WARN] Confirmed process remains: $($artifact.Path)") }
+        else { $log.Add("[OK] Confirmed process did not return: $($artifact.Path)") }
+    }
+    foreach ($artifact in @($artifacts | Where-Object Type -eq 'StartupShortcut')) {
+        try { Remove-Item -LiteralPath $artifact.Path -Force -ErrorAction Stop; $log.Add("[OK] Removed confirmed Startup shortcut: $($artifact.Path)") }
+        catch { $log.Add("[WARN] Could not remove Startup shortcut: $($artifact.Path) :: $($_.Exception.Message)") }
+    }
+    foreach ($artifact in @($artifacts | Where-Object Type -eq 'Registry')) {
+        if ($artifact.Path -match '^HKLM:' -and -not $isAdmin) { $log.Add("[WARN] Skipped HKLM value without elevation: $($artifact.Name)"); continue }
+        try { Remove-ItemProperty -LiteralPath $artifact.Path -Name $artifact.Name -Force -ErrorAction Stop; $log.Add("[OK] Removed confirmed registry value: $($artifact.Path)::$($artifact.Name)") }
+        catch { $log.Add("[WARN] Could not remove registry value: $($artifact.Path)::$($artifact.Name) :: $($_.Exception.Message)") }
+    }
+    foreach ($folder in @(Get-ConfirmedWormDirectories)) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        if (($folder -match '^(?i)(C:\\ProgramData\\|C:\\Kaspersky)') -and -not $isAdmin) { $log.Add("[WARN] Skipped protected folder without elevation: $folder"); continue }
+        try {
+            & attrib.exe -r -s -h "$folder\*" /s /d 2>$null
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $folder) { $log.Add("[WARN] Worm folder remains: $folder") } else { $log.Add("[OK] Removed confirmed worm folder: $folder") }
+        } catch { $log.Add("[WARN] Could not remove worm folder: $folder :: $($_.Exception.Message)") }
+    }
+    $remaining = @(Get-HostConfirmedWormArtifacts)
+    if ($remaining.Count -eq 0) { $log.Add('[OK] Post-cleanup verification: no confirmed worm artifacts remain.') }
+    else { $log.Add("[WARN] Post-cleanup verification: $($remaining.Count) confirmed artifact(s) remain.") }
+    $report = Save-HostCleanupReport -LogDir $LogDir -Lines $log.ToArray()
+    Write-Host "[INFO] Host cleanup report saved to: $report" -ForegroundColor Cyan
+    return [PSCustomObject]@{ Success = ($remaining.Count -eq 0); Remaining = $remaining; ReportPath = $report }
 }
 
 function Invoke-WindowsPersistenceAudit {
@@ -1311,6 +1478,16 @@ function Start-RescueMainLoop {
             $ans = (Read-Host 'Run Windows Persistence Audit - Read-Only on this PC? [Y/N]').Trim()
             if ($ans -match '^(?i)Y(ES)?$') {
                 Invoke-WindowsPersistenceAudit -LogDir $logInfo.Path
+                $hostCheck = Invoke-HostPreFlightCheck
+                if ($hostCheck.IsInfected) {
+                    Write-Host ''
+                    Write-Host 'Confirmed USB worm artifacts found on Host PC. Run surgical cleanup now? [Y/N]' -ForegroundColor Yellow
+                    Show-ConfirmedHostArtifacts -Artifacts $hostCheck.Artifacts
+                    $hostAnswer = (Read-Host 'Run surgical cleanup now? [Y/N]').Trim()
+                    if ($hostAnswer -match '^(?i)Y(ES)?$') {
+                        [void](Invoke-HostSurgicalCleanup -PreFlight $hostCheck -LogDir $logInfo.Path)
+                    }
+                }
             }
             Wait-EnterKey
             continue
@@ -1322,6 +1499,28 @@ function Start-RescueMainLoop {
             Write-Host '[INFO] Modifications are blocked on boot partitions to prevent boot damage.' -ForegroundColor Gray
             Wait-EnterKey
             continue
+        }
+
+        $hostCheck = Invoke-HostPreFlightCheck
+        if (-not $hostCheck.IsInfected) {
+            Write-Host '[OK] Host PC pre-flight check passed (no active USB worm detected).' -ForegroundColor Green
+        } else {
+            Write-Host ''
+            Write-Host '[CRITICAL] Active USB worm detected on this PC! Cleaning the USB drive first will cause immediate re-infection.' -ForegroundColor Red
+            Show-ConfirmedHostArtifacts -Artifacts $hostCheck.Artifacts
+            $disinfect = (Read-Host 'Disinfect Host PC first before scanning USB drive? [Y/N]').Trim()
+            if ($disinfect -match '^(?i)Y(ES)?$') {
+                $cleanupResult = Invoke-HostSurgicalCleanup -PreFlight $hostCheck -LogDir $logInfo.Path
+                if (-not $cleanupResult.Success) {
+                    Write-Host '[WARN] Confirmed host artifacts remain. USB may be re-infected.' -ForegroundColor Yellow
+                    $continueAfterHostFailure = (Read-Host 'Continue with USB scan anyway? [Y/N]').Trim()
+                    if ($continueAfterHostFailure -notmatch '^(?i)Y(ES)?$') { Wait-EnterKey; continue }
+                }
+            } else {
+                Write-Host '[WARN] The USB drive may be re-infected immediately by this PC.' -ForegroundColor Yellow
+                $continueWithoutHost = (Read-Host 'Continue with USB scan anyway? [Y/N]').Trim()
+                if ($continueWithoutHost -notmatch '^(?i)Y(ES)?$') { Wait-EnterKey; continue }
+            }
         }
 
         $scanResult = Invoke-ReadOnlyDriveScan -DriveInfo $selectedDrive
